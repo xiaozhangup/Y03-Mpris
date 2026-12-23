@@ -2,11 +2,16 @@
 
 让 SDCINNOVATION Y03 三键旋钮小键盘（USB `0816:06a1`）的三颗 RGB 灯跟随 Linux MPRIS 播放器的专辑封面。播放时三色从左向右流动，切歌时用 1.2 秒平滑过渡，暂停和恢复时用 0.8 秒减速或加速。动画帧只更新 RAM。
 
-**硬件要求**　实时灯光依赖 Y03 RGB v1 固件扩展。原厂固件仅凭相同 USB ID 无法确认兼容。项目附带离线补丁生成器，未附带原厂镜像、个人设备备份或自动刷机程序。
+**首次使用原厂键盘，请先看 [备份、打补丁与刷入](#firmware)**。实时灯光需要 Y03 RGB v1 扩展。仓库提供 Linux 备份、补丁、刷入和恢复工具。固件由你自己键盘的备份生成，仓库不分发个人镜像。
 
 ## 安装与运行
 
-需要 Linux 桌面会话、Python 3.10 或更高版本、dbus-python 和 Pillow。可以使用发行版提供的 Python 包，或在有 D-Bus 和 GLib 开发依赖的环境中安装 `requirements.txt`。
+需要 Linux 和 Python 3.10 或更高版本。固件工具和直接改色只用 Python 标准库。运行 MPRIS 联动另需桌面会话、dbus-python 和 Pillow，可用发行版的 Python 包或在有 D-Bus 和 GLib 开发依赖的环境中安装 `requirements.txt`。以下命令均在仓库根目录运行。
+
+```bash
+git clone https://github.com/xiaozhangup/Y03-Mpris.git
+cd Y03-Mpris
+```
 
 在使用 systemd-logind 的桌面上，若当前用户没有配置接口的读写权限，可以安装以下规则。它只匹配该型号的 USB 接口 02。安装后重新插入键盘。
 
@@ -15,7 +20,90 @@ sudo install -m 0644 71-sdcinnovation-y03-rgb-hidraw.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 ```
 
-保持原厂灯效关闭。先单独验证左右方向，再启动封面联动。
+<a id="firmware"></a>
+
+## 备份、打补丁与刷入
+
+**仅适用于已验证的 Y03 v100 版本。** 只连接一台目标键盘，关闭网页驱动和灯光程序，保持供电稳定。若使用本仓库的 tmux 启动方式，先进入 `tmux attach -t y03`，按 Ctrl+C 停止联动。刷写中不要拔线、挂起电脑或打断进程。固件不兼容或写入中断可能使键盘停留在升级模式，无法保证都能通过 USB 恢复。
+
+### 1. 检查设备与权限
+
+```bash
+python3 y03_firmware.py info
+```
+
+正常模式应为 `0816:06a1`、接口 02，打印 `firmware 100`。这一步只读版本。**版本号相同仍需通过后续程序区和 Bootloader 校验。** 已装 RGB v1 的键盘也会报告 100。
+
+升级时键盘会重新枚举成 `5566:0009 ZXW Boot`。使用 systemd-logind 的桌面用户请在操作前安装下列临时规则，供当前本地会话访问该升级接口。日常改色只用前面的普通规则。
+
+```bash
+sudo install -d /run/udev/rules.d
+sudo install -m 0644 firmware/71-y03-boot-temporary.rules /run/udev/rules.d/
+sudo udevadm control --reload-rules
+```
+
+### 2. 备份自己的原厂固件
+
+把备份存到仓库外，保留一份离线副本。镜像可能包含个人按键、宏和其他配置，**不要上传或发给别人**。
+
+```bash
+mkdir -p -m 700 ../y03-backup
+python3 y03_firmware.py backup ../y03-backup/stock.bin --confirm
+```
+
+工具在同一 USB 端口跟踪键盘，连续读取两遍 32 KiB，逐字节一致后才新建文件并打印 SHA-256。备份不会覆盖已有文件。请确认日志显示「原厂 v100」和「已返回正常模式」。如果显示 RGB v1，得到的是已修改镜像，请找回最初的原厂备份。
+
+备份不重写应用程序，但进入和退出升级模式会更新 Flash 启动标志。标记也包含在读回镜像中。**不要将整个 32 KiB 镜像直接刷回设备。**
+
+### 3. 离线生成并验证补丁
+
+```bash
+python3 firmware/build_rgb.py ../y03-backup/stock.bin ../y03-backup/rgb-v1.bin
+python3 y03_firmware.py verify ../y03-backup/stock.bin ../y03-backup/rgb-v1.bin
+```
+
+以上两条命令均不访问 USB。生成器检查原厂程序区和 Bootloader 的 SHA-256，拒绝覆盖输出文件。校验命令重新生成补丁并逐字节核对，预期只列出 `0x3200` 和 `0x0C80` 两页。如果不匹配，请停止。不要修改校验值、套用别人的镜像或改用其他型号的 `3keysd_v105.bin`。
+
+### 4. 刷入 RGB v1
+
+```bash
+python3 y03_firmware.py flash ../y03-backup/stock.bin ../y03-backup/rgb-v1.bin --confirm
+```
+
+工具再次验证本地文件并双读设备，先写入扩展代码页 `0x3200`，再更新命令分发页 `0x0C80`。每页 128 字节，每次写入后都检查设备返回的校验和，并读回整个镜像进行比对。已匹配的页会跳过。工具保留当前配置、键位、宏和 Bootloader，不提供任意地址写入功能。
+
+看到「RGB v1」和「已返回正常模式」后再继续。实际设备若开启了原厂灯效，请先通过原厂设置关闭，以免它覆盖 RAM 颜色。关闭原厂灯效属于一次配置写入。
+
+### 5. 清理升级权限，检查灯光
+
+```bash
+sudo rm -f /run/udev/rules.d/71-y03-boot-temporary.rules
+sudo udevadm control --reload-rules
+python3 y03_rgb.py ff0000 00ff00 0000ff
+python3 y03_rgb.py off
+```
+
+第一条改色命令应该使左、中、右分别亮红、绿、蓝，第二条关灯。两条命令都只改 RAM。完成后可以直接启动 [封面联动](#跟随-mpris-封面)。
+
+### 恢复原厂程序
+
+先停止联动，按第 1 步重新安装临时升级规则。使用最初备份的 `stock.bin`，无需重新生成补丁。
+
+```bash
+python3 y03_firmware.py restore ../y03-backup/stock.bin --confirm
+```
+
+恢复按相反顺序写入，先还原分发页，再还原扩展页。只恢复两个程序页，保留备份以后修改过的按键与宏。确认「原厂 v100」和「已返回正常模式」，然后执行第 5 步的两条权限清理命令。恢复后 RAM RGB 命令不再可用。
+
+### 如果操作中断
+
+先用 `lsusb` 查看当前状态。正常模式运行 `info` 即可。若只有 `5566:0009`，请确认它是刚才的 Y03，移除其他同类设备，保持临时规则有效。若刚补装规则，先运行 `sudo udevadm trigger --action=change --subsystem-match=hidraw --settle` 再尝试连接。
+
+- **仅进入了升级模式，未开始写入**。可执行 `python3 y03_firmware.py exit --confirm`。工具只在读回的是已识别的完整原厂或 RGB v1 程序时退出。
+- **只有第一页写完且校验成功**。如设备仍在升级模式，执行 `python3 y03_firmware.py restore ../y03-backup/stock.bin --bootloader --confirm`，或在原来的 `flash` 命令后加 `--bootloader` 继续。工具只接受原厂、RGB v1 和已知的中间状态。
+- **写入中断、返回校验错误或固件无法识别**。保持供电，保存日志和原始备份。不要反复重试、强制退出或刷写其他型号的镜像。工具无法保证修复写入了一半的页面。
+
+## 直接控制与后台运行
 
 ```bash
 python3 y03_rgb.py ff0000 00ff00 0000ff
@@ -25,15 +113,7 @@ python3 mpris_cover_light.py
 
 也可以用 `tmux new-session -d -s y03 'python3 -u mpris_cover_light.py'` 后台运行，用 `tmux attach -t y03` 查看当前曲目和取色。手动改色前请先停止联动，避免下一帧覆盖。
 
-## 固件扩展
-
-已验证的设备运行 Y03 v100。使用自己的 32 KiB 原始读回备份执行以下命令，生成器会检查程序区哈希，拒绝不匹配的版本。它不会访问 USB，也不会覆盖已有文件。
-
-```bash
-python3 firmware/build_rgb.py Y03-stock-readback.bin Y03-rgb-v1-readback.bin
-```
-
-两个文件都包含设备配置和升级状态标记，**请勿公开个人备份或直接整片刷写**。补丁仅修改从 `0x0C80` 和 `0x3200` 开始的两个 128 字节页，保留原厂 Bootloader。其他型号的 `3keysd_v105.bin` 无法替代 Y03 备份。
+## RAM RGB 协议
 
 扩展命令为 `06 20 09 59`，之后依次传入右、中、左三颗灯的 BRG 数据，共 9 个颜色字节。设备返回 `AA 20 09 59` 和原颜色数据。Python 接口接受从左到右的 RGB 值，负责转换顺序。
 
@@ -195,7 +275,7 @@ KeyboardHID("/dev/hidraw5")
 
 `set_macros()` 会替换全部 16 个宏槽；没有传入或内容为空的槽会被清掉。要只改一个宏，先 `get_macros()`，修改返回列表中的目标槽，再把完整列表传回去。
 
-网页主程序还包含 URL 配置和固件升级命令，但它服务很多型号。实测 Y03 对 URL 读取命令不回应；固件包格式又与 MCU 型号绑定，所以这个库没有包装这两组命令。需要研究时可直接调用 `exchange(command, data)`，不要在未知固件上试升级命令。
+网页主程序还包含 URL 配置和固件升级命令，服务于多个型号。实测 Y03 对 URL 读取命令不回应。固件操作由独立的 `y03_firmware.py` 处理，不要在未知固件上试升级命令。
 
 网页和 Python 程序不要同时连接设备，否则两边可能读走对方的响应。
 

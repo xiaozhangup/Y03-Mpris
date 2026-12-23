@@ -1,0 +1,2 @@
+# Temporary access for the active local session during a Y03 firmware operation.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="5566", ATTRS{idProduct}=="0009", ATTRS{manufacturer}=="ZXW", ATTRS{product}=="Boot", TAG+="uaccess"
