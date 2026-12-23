@@ -1,0 +1,2 @@
+# Grant the active local user access only to the Y03 vendor interface.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0816", ATTRS{idProduct}=="06a1", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"
