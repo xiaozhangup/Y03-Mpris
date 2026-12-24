@@ -52,6 +52,17 @@ class CoverColor:
         return "#" + "".join(f"{channel:02X}" for channel in self.rgb)
 
 
+@dataclass(slots=True)
+class _ColorCluster:
+    share: float
+    r: float
+    g: float
+    b: float
+    lab: tuple[float, float, float]
+    chroma: float
+    hsv: tuple[float, float, float]
+
+
 @dataclass(frozen=True, slots=True)
 class Playback:
     service: str
@@ -61,15 +72,146 @@ class Playback:
     artists: tuple[str, ...]
 
 
+def _srgb_to_linear(channel: float) -> float:
+    return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+
+def _rgb_to_oklab(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    r, g, b = (_srgb_to_linear(max(0.0, min(1.0, channel / 255.0))) for channel in rgb)
+    l_cone = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m_cone = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s_cone = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_ = math.cbrt(max(0.0, l_cone))
+    m_ = math.cbrt(max(0.0, m_cone))
+    s_ = math.cbrt(max(0.0, s_cone))
+    return (
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    )
+
+
+def _cover_color_from_rgb(rgb: RGB) -> CoverColor:
+    hue, saturation, value = colorsys.rgb_to_hsv(*(channel / 255.0 for channel in rgb))
+    return CoverColor(
+        hue=round(hue * 360) % 360,
+        saturation=round(saturation * 100),
+        value=round(value * 100),
+        rgb=rgb,
+    )
+
+
+def _cover_color_from_hsv(hue: float, saturation: float, value: float) -> CoverColor:
+    r, g, b = colorsys.hsv_to_rgb(hue % 1.0, max(0.0, min(1.0, saturation)), max(0.0, min(1.0, value)))
+    rgb = (round(r * 255), round(g * 255), round(b * 255))
+    return _cover_color_from_rgb(rgb)
+
+
+def _hue_distance_deg(hue_a: float, hue_b: float) -> float:
+    diff = abs((hue_a - hue_b) * 360.0) % 360.0
+    return min(diff, 360.0 - diff)
+
+
+def _make_cluster(share: float, r: float, g: float, b: float) -> _ColorCluster:
+    lab = _rgb_to_oklab((r, g, b))
+    hsv = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+    return _ColorCluster(
+        share=share,
+        r=r,
+        g=g,
+        b=b,
+        lab=lab,
+        chroma=math.hypot(lab[1], lab[2]),
+        hsv=hsv,
+    )
+
+
+def _merge_clusters(samples: list[_ColorCluster], threshold: float) -> list[_ColorCluster]:
+    clusters: list[_ColorCluster] = []
+    for sample in sorted(samples, key=lambda item: item.share, reverse=True):
+        nearest: _ColorCluster | None = None
+        nearest_dist = threshold
+        for cluster in clusters:
+            dist = math.dist(sample.lab, cluster.lab)
+            if dist < nearest_dist:
+                nearest = cluster
+                nearest_dist = dist
+        if nearest is None:
+            clusters.append(sample)
+        else:
+            total = nearest.share + sample.share
+            r = (nearest.r * nearest.share + sample.r * sample.share) / total
+            g = (nearest.g * nearest.share + sample.g * sample.share) / total
+            b = (nearest.b * nearest.share + sample.b * sample.share) / total
+            updated = _make_cluster(total, r, g, b)
+            nearest.share = updated.share
+            nearest.r = updated.r
+            nearest.g = updated.g
+            nearest.b = updated.b
+            nearest.lab = updated.lab
+            nearest.chroma = updated.chroma
+            nearest.hsv = updated.hsv
+    return clusters
+
+
+def _derive_companion(primary: _ColorCluster, existing: list[_ColorCluster], *, chromatic: bool) -> CoverColor:
+    h, s, v = primary.hsv
+    if not chromatic:
+        if len(existing) == 1:
+            return _cover_color_from_hsv(h, min(0.12, s), min(0.95, max(0.70, v + 0.18)))
+        return _cover_color_from_hsv(h, min(0.10, s * 0.7), max(0.45, min(0.85, v - 0.14)))
+
+    if len(existing) == 1:
+        # Analogous lighter companion for monochrome/single-hue covers.
+        return _cover_color_from_hsv(h + 24 / 360.0, max(0.35, s * 0.85), min(0.96, max(0.75, v + 0.10)))
+
+    second = existing[1]
+    h2, s2, v2 = second.hsv
+    hue_diff = _hue_distance_deg(h, h2)
+    if hue_diff < 25.0:
+        # Both selected colors share a hue family (e.g. crimson + soft pink);
+        # add a warm/cool analogous accent rather than a jarring complement.
+        return _cover_color_from_hsv(
+            h - 22 / 360.0,
+            max(0.45, min(0.95, (s + s2) * 0.55)),
+            min(0.95, max(0.72, (v + v2) * 0.52)),
+        )
+    # Two distinct hues exist: place a harmonious bridge slightly offset from primary.
+    delta = ((h2 - h + 0.5) % 1.0) - 0.5
+    bridge_h = (h + delta * 0.5) % 1.0
+    return _cover_color_from_hsv(
+        bridge_h,
+        max(0.40, min(0.95, (s + s2) * 0.5)),
+        min(0.95, max(0.72, (v + v2) * 0.5)),
+    )
+
+
+def led_swatch(color: CoverColor) -> tuple[float, float, float]:
+    """Map a representative cover color to a smooth, diffuser-friendly LED swatch."""
+    hue = color.hue / 360.0
+    saturation = color.saturation / 100.0
+    if saturation < 0.10:
+        return colorsys.hsv_to_rgb(hue, saturation * 0.5, 1.0)
+    # Gently lift muted chromatic colors so the diffuser doesn't wash them out,
+    # without turning pastels into harsh neon.
+    led_saturation = min(1.0, 0.25 + 0.75 * (saturation ** 0.75))
+    return colorsys.hsv_to_rgb(hue, led_saturation, 1.0)
+
+
+def _led_oklab(color: CoverColor) -> tuple[float, float, float]:
+    r, g, b = led_swatch(color)
+    return _rgb_to_oklab((r * 255.0, g * 255.0, b * 255.0))
+
+
 def cover_palette(data: bytes) -> tuple[CoverColor, ...]:
-    """Keep a representative color and two contrasting colors from the cover."""
+    """Extract a representative primary color and two harmonious companions from the cover."""
     with warnings.catch_warnings():
         warnings.simplefilter("error", Image.DecompressionBombWarning)
         with Image.open(BytesIO(data)) as source:
             image = source.convert("RGB")
             image.thumbnail((96, 96), Image.Resampling.LANCZOS)
             quantized = image.quantize(
-                colors=24,
+                colors=32,
                 method=Image.Quantize.MEDIANCUT,
                 dither=Image.Dither.NONE,
             )
@@ -78,31 +220,87 @@ def cover_palette(data: bytes) -> tuple[CoverColor, ...]:
     if not palette or not entries:
         raise ValueError("封面没有可用颜色")
 
-    candidates = {}
+    total_pixels = sum(count for count, _ in entries)
+    samples: list[_ColorCluster] = []
     for count, index in entries:
-        rgb = tuple(palette[index * 3 : index * 3 + 3])
-        hue, saturation, value = colorsys.rgb_to_hsv(*(channel / 255 for channel in rgb))
-        # Boost muted hues for the diffusers, but keep actual grays neutral.
-        color = CoverColor(
-            hue=round(hue * 360) % 360,
-            saturation=0 if saturation < 0.08 else max(65, round(saturation * 100)),
-            value=max(60, round(value * 100)),
-            rgb=rgb,
+        r, g, b = palette[index * 3 : index * 3 + 3]
+        samples.append(_make_cluster(count / total_pixels, float(r), float(g), float(b)))
+
+    # Filter out near-black shadows (where HSV saturation is noisy) and washed-out grays.
+    chromatic_samples = [
+        sample for sample in samples if sample.lab[0] >= 0.26 and sample.chroma >= 0.048
+    ]
+    chromatic = sum(sample.share for sample in chromatic_samples) >= 0.025
+
+    if chromatic:
+        clusters = _merge_clusters(chromatic_samples, threshold=0.11)
+        primary = max(
+            clusters,
+            key=lambda c: (c.share ** 0.85) * (0.25 + c.chroma ** 0.75) * (0.45 + 0.55 * min(1.0, c.lab[0] / 0.55)),
         )
-        candidates[color] = count * (0.15 + saturation) * (0.25 + value)
+    else:
+        usable = [sample for sample in samples if sample.lab[0] >= 0.18] or samples
+        clusters = _merge_clusters(usable, threshold=0.08)
+        primary = max(clusters, key=lambda c: c.share * (0.5 + 0.5 * c.lab[0]))
 
-    selected = [max(candidates, key=candidates.get)]
-    # Compare hue and saturation at equal intensity so shadows don't dominate.
-    swatches = {
-        c: colorsys.hsv_to_rgb(c.hue / 360, c.saturation / 100, 1.0) for c in candidates
-    }
-    def score(c: CoverColor) -> float:
-        distance = min(math.dist(swatches[c], swatches[other]) for other in selected)
-        return math.sqrt(candidates[c]) * distance * (0.5 if not c.saturation else 1.0)
+    selected_clusters: list[_ColorCluster] = [primary]
+    selected_led_labs: list[tuple[float, float, float]] = [
+        _led_oklab(_cover_color_from_rgb((round(primary.r), round(primary.g), round(primary.b))))
+    ]
+    min_share = max(0.02, primary.share * 0.08)
 
-    while len(selected) < 3:
-        selected.append(max(candidates, key=score))
-    return tuple(selected)
+    while len(selected_clusters) < 3:
+        best_cluster: _ColorCluster | None = None
+        best_led_lab: tuple[float, float, float] | None = None
+        best_score = 0.0
+        for candidate in clusters:
+            if candidate in selected_clusters or candidate.share < min_share:
+                continue
+            min_dist = min(math.dist(candidate.lab, chosen.lab) for chosen in selected_clusters)
+            if min_dist < 0.11:
+                continue
+            cand_color = _cover_color_from_rgb((round(candidate.r), round(candidate.g), round(candidate.b)))
+            cand_led_lab = _led_oklab(cand_color)
+            if chromatic:
+                min_led_dist = min(math.dist(cand_led_lab, lab) for lab in selected_led_labs)
+                if min_led_dist < 0.10:
+                    continue
+                effective_dist = min_led_dist
+            else:
+                effective_dist = min_dist
+            # Cap distance reward once clearly distinct so tiny clashing accents don't win.
+            dist_factor = min(1.0, effective_dist / 0.20)
+            hue_diff = _hue_distance_deg(candidate.hsv[0], primary.hsv[0])
+            harmony = 0.45 if (chromatic and hue_diff > 135.0 and candidate.share < 0.10) else 1.0
+            chroma_factor = (0.30 + candidate.chroma ** 0.7) if chromatic else (0.5 + 0.5 * candidate.lab[0])
+            score = (candidate.share ** 0.8) * chroma_factor * dist_factor * harmony
+            if score > best_score:
+                best_score = score
+                best_cluster = candidate
+                best_led_lab = cand_led_lab
+        if best_cluster is None or best_led_lab is None:
+            break
+        selected_clusters.append(best_cluster)
+        selected_led_labs.append(best_led_lab)
+
+    colors: list[CoverColor] = [
+        _cover_color_from_rgb((round(c.r), round(c.g), round(c.b))) for c in selected_clusters
+    ]
+    while len(colors) < 3:
+        companion = _derive_companion(primary, selected_clusters, chromatic=chromatic)
+        colors.append(companion)
+        selected_clusters.append(
+            _make_cluster(0.0, float(companion.rgb[0]), float(companion.rgb[1]), float(companion.rgb[2]))
+        )
+        selected_led_labs.append(_led_oklab(companion))
+
+    # Keep primary at index 0; place the closer companion at index 1 for smoother flow.
+    if math.dist(selected_led_labs[0], selected_led_labs[2]) < math.dist(
+        selected_led_labs[0], selected_led_labs[1]
+    ):
+        colors[1], colors[2] = colors[2], colors[1]
+
+    return tuple(colors)
 
 
 def dominant_cover_color(data: bytes) -> CoverColor:
@@ -287,10 +485,7 @@ def run(*, player: str | None, device: str | None, interval: float, brightness: 
                     if cover_job_url == current_art_url:
                         # On another track change, continue from the last rendered mix.
                         fade_from = current
-                        target = tuple(
-                            colorsys.hsv_to_rgb(c.hue / 360, c.saturation / 100, 1.0)
-                            for c in new_palette
-                        )
+                        target = tuple(led_swatch(c) for c in new_palette)
                         fade_start = time.monotonic()
                         art_url = cover_job_url
                         failed_art_url = ""

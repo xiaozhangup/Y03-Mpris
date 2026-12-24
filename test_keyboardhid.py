@@ -19,7 +19,7 @@ from keyboardhid import (
     modifier_mask,
     parse_macro_data,
 )
-from mpris_cover_light import desired_mode, dominant_cover_color, light_matches
+from mpris_cover_light import cover_palette, desired_mode, dominant_cover_color, led_swatch, light_matches
 
 
 class ProtocolTest(unittest.TestCase):
@@ -119,6 +119,39 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(desired_mode("Paused"), "static")
         config = LightConfig(1, 2, 3, 1, 0, True, 255, 216, 90, 85)
         self.assertTrue(light_matches(config, ("breathing", 3, 1, 216, 91, 86)))
+
+    def test_cover_palette_filters_dark_shadow_noise(self):
+        image = Image.new("RGB", (100, 100), (220, 15, 50))
+        for y in range(55, 95):
+            for x in range(100):
+                image.putpixel((x, y), (0, 23, 15))
+        for y in range(95, 100):
+            for x in range(100):
+                image.putpixel((x, y), (230, 140, 155))
+        encoded = BytesIO()
+        image.save(encoded, "PNG")
+        palette = cover_palette(encoded.getvalue())
+        self.assertEqual(len(palette), 3)
+        # Near-black tinted green shadows (#00170F) must not become a bright green LED swatch.
+        for color in palette:
+            self.assertFalse(90 <= color.hue <= 210, f"unexpected green/cyan tint: {color}")
+
+    def test_cover_palette_keeps_grayscale_neutral(self):
+        image = Image.new("RGB", (60, 60), (128, 128, 128))
+        for y in range(20):
+            for x in range(60):
+                image.putpixel((x, y), (20, 20, 20))
+        for y in range(40, 60):
+            for x in range(60):
+                image.putpixel((x, y), (235, 235, 235))
+        encoded = BytesIO()
+        image.save(encoded, "PNG")
+        palette = cover_palette(encoded.getvalue())
+        for color in palette:
+            self.assertLessEqual(color.saturation, 12)
+            r, g, b = led_swatch(color)
+            self.assertAlmostEqual(r, g, places=2)
+            self.assertAlmostEqual(g, b, places=2)
 
 
 if __name__ == "__main__":
